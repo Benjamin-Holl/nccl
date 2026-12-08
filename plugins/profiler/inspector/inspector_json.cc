@@ -211,6 +211,12 @@ static inline inspectorResult_t inspectorCompletedColl(jsonFileOutput* jfo,
 
     JSON_CHK(jsonKey(jfo, "coll_msg_size_bytes")); JSON_CHK(jsonUint64(jfo, op->msgSizeBytes));
 
+    JSON_CHK(jsonKey(jfo, "coll_algo")); JSON_CHK(jsonStr(jfo, op->algo ? op->algo : "unknown, likely P2P"));
+
+    JSON_CHK(jsonKey(jfo, "coll_proto")); JSON_CHK(jsonStr(jfo, op->proto ? op->proto : "unknown, likely P2P"));
+
+    JSON_CHK(jsonKey(jfo, "coll_nchannels")); JSON_CHK(jsonInt(jfo, op->evtTrk.nChannels));
+
     JSON_CHK(jsonKey(jfo, "coll_exec_time_us")); JSON_CHK(jsonUint64(jfo, op->execTimeUsecs));
 
     JSON_CHK(jsonKey(jfo, "coll_timing_source")); JSON_CHK(jsonStr(jfo, inspectorTimingSourceToString(op->timingSource)));
