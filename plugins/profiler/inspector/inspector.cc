@@ -25,7 +25,6 @@
 #include <errno.h>
 #include <cstring>
 #include <chrono>
-#include <thread>
 #include <cuda_runtime.h>
 
 #include "common.h"
@@ -490,11 +489,7 @@ static void genDumpDir(char** workdir) {
 
 
 inspectorDumpThread::inspectorDumpThread(const char* _outputRoot, int64_t _sampleIntervalUsecs)
-  : jfo(nullptr), outputRoot(strdup(_outputRoot)), sampleIntervalUsecs(_sampleIntervalUsecs) {
-  if (inspectorLockInit(&guard) != inspectorSuccess) {
-    INFO_INSPECTOR("NCCL Inspector inspectorDumpThread: couldn't init lock");
-  }
-}
+  : jfo(nullptr), outputRoot(strdup(_outputRoot)), sampleIntervalUsecs(_sampleIntervalUsecs) {}
 
 inspectorDumpThread::~inspectorDumpThread() {
   // Close and cleanup Prometheus files, only in Prom mode
@@ -528,9 +523,6 @@ inspectorDumpThread::~inspectorDumpThread() {
   if (outputRoot != nullptr) {
     free(outputRoot);
     outputRoot = nullptr;
-  }
-  if (inspectorLockDestroy(&guard) != inspectorSuccess) {
-    INFO_INSPECTOR("NCCL Inspector inspectorDumpThread: couldn't destroy lock");
   }
 }
 
@@ -606,9 +598,7 @@ FILE* inspectorDumpThread::getOrCreateFileHandle(const char* deviceUuidStr,
 }
 
 void inspectorDumpThread::startThread() {
-  inspectorLockWr(&guard);
   run = true;
-  inspectorUnlockRWLock(&guard);
   if (pthread_create(&pthread, NULL, dumpMain, this) != 0) {
     INFO_INSPECTOR(
       "NCCL Inspector inspectorDumpThread: couldn't create dump thread!");
@@ -619,18 +609,17 @@ void inspectorDumpThread::startThread() {
 }
 
 void inspectorDumpThread::stopThread() {
-  INFO(NCCL_ENV, "NCCL Inspector Stopping Dump thread");
-  inspectorLockWr(&guard);
-  run = false;
-  inspectorUnlockRWLock(&guard);
-  if (threadStarted) {
-    pthread_join(pthread, nullptr);
-    threadStarted = false;
+  if (!threadStarted) return;
+  {
+    std::lock_guard<std::mutex> lock(guard);
+    run = false;
   }
-  INFO_INSPECTOR( "NCCL Inspector inspectorDumpThread: stopped");
+  wakeup.notify_one();
+  pthread_join(pthread, nullptr);
+  threadStarted = false;
 }
 
-inspectorResult_t inspectorDumpThread::inspectorStateDump(const char* output_root) {
+inspectorResult_t inspectorDumpThread::dumpComms(struct inspectorCommInfoList* commList) {
   if (!ncclInspectorInit) {
     return inspectorUninitializedError;
   }
@@ -646,21 +635,19 @@ inspectorResult_t inspectorDumpThread::inspectorStateDump(const char* output_roo
         "NCCL_INSPECTOR_PROM_DUMP=1; Prometheus textfile output is skipped");
       warnedOtelPromDumpConflict = true;
     }
-    return inspectorStateDumpOtel(output_root);
-  } else if (enableNcclInspectorPromDump) {
-    return inspectorStateDumpProm(output_root);
-  } else {
-    return inspectorStateDumpJSON(output_root);
+    return inspectorOtelCommInfoListDump(commList);
   }
-}
+  if (enableNcclInspectorPromDump) {
+    return inspectorPromCommInfoListDump(commList, outputRoot, this);
+  }
 
-inspectorResult_t inspectorDumpThread::inspectorStateDumpJSON(const char* output_root) {
   if (jfo == 0) {
     char hostname[256];
     gethostname(hostname, 255);
     char tmp[2048];
-    snprintf(tmp, sizeof(tmp), "%s/%s-pid%d.log", output_root, hostname, getpid());
-    jsonResult_t result = jsonInitFileOutput(&jfo, tmp);
+    snprintf(tmp, sizeof(tmp), "%s/%s-pid%d.log", outputRoot, hostname, getpid());
+    // The last communicator can finalize before this process creates another.
+    jsonResult_t result = jsonInitFileOutput(&jfo, tmp, /*append=*/true);
     if (jsonSuccess != result) {
       INFO_INSPECTOR("Cannot open %s for writing: %s", tmp, jsonErrorString(result));
       return inspectorFileOpenError;
@@ -668,104 +655,62 @@ inspectorResult_t inspectorDumpThread::inspectorStateDumpJSON(const char* output
     chmod(tmp, 0666);
   }
 
-  if (jfo != nullptr) {
-    inspectorCommInfoListDump(jfo, &g_state.liveComms);
-    inspectorCommInfoListDump(jfo, &g_state.deletedComms);
-  }
-
-  if (g_state.deletedComms.ncomms > 0) {
-    inspectorCommInfoListFinalize(&g_state.deletedComms);
-  }
-  return inspectorSuccess;
+  return inspectorCommInfoListDump(jfo, commList);
 }
 
-inspectorResult_t inspectorDumpThread::inspectorStateDumpProm(const char* output_root) {
-  // Write communicators directly to files with per-device flushing
-  // handled inside
-  inspectorResult_t dumpResult = inspectorPromCommInfoListDump(&g_state.liveComms,
-                                                               output_root,
-                                                               this);
-  if (dumpResult != inspectorSuccess) {
-    INFO_INSPECTOR("NCCL Inspector: Direct Prometheus dump failed: %s",
-                   inspectorErrorString(dumpResult));
-    return dumpResult;
-  }
+inspectorResult_t inspectorDumpThread::inspectorStateDump() {
+  INS_CHK(dumpComms(&g_state.liveComms));
 
-  // Finalize deleted communicators
-  if (g_state.deletedComms.ncomms > 0) {
-    inspectorCommInfoListFinalize(&g_state.deletedComms);
-  }
+  // Detach one batch. A communicator retired while this batch is being
+  // written must stay queued for the next dump, never be freed unwritten.
+  auto& deleted = g_state.deletedComms;
+  INS_CHK(inspectorLockWr(&deleted.guard));
+  if (!deleted.comms) return inspectorUnlockRWLock(&deleted.guard);
+  inspectorCommInfoList batch{deleted.comms, deleted.ncomms, PTHREAD_RWLOCK_INITIALIZER};
+  deleted.comms = nullptr;
+  deleted.ncomms = 0;
+  INS_CHK(inspectorUnlockRWLock(&deleted.guard));
 
-  return inspectorSuccess;
-}
-
-inspectorResult_t inspectorDumpThread::inspectorStateDumpOtel(const char* output_root) {
-  (void)output_root;
-
-  inspectorResult_t dumpResult = inspectorOtelCommInfoListDump(&g_state.liveComms);
-  if (dumpResult != inspectorSuccess) {
-    INFO_INSPECTOR("NCCL Inspector: OTLP dump failed: %s",
-                   inspectorErrorString(dumpResult));
-    return dumpResult;
-  }
-
-  if (g_state.deletedComms.ncomms > 0) {
-    inspectorCommInfoListFinalize(&g_state.deletedComms);
-  }
-
-  return inspectorSuccess;
+  inspectorResult_t res = dumpComms(&batch);
+  INS_CHK(inspectorCommInfoListFinalize(&batch));
+  INS_CHK(inspectorLockDestroy(&batch.guard));
+  return res;
 }
 
 void* inspectorDumpThread::dumpMain(void* arg) {
-  inspectorDumpThread* dumper = (inspectorDumpThread*)arg;
-  inspectorResult_t res = inspectorSuccess;
-
+  auto* dumper = static_cast<inspectorDumpThread*>(arg);
+  std::unique_lock<std::mutex> lock(dumper->guard);
   while (dumper->run) {
-    inspectorLockWr(&dumper->guard);
-    if (!dumper->run) {
-      inspectorUnlockRWLock(&dumper->guard);
-      break;
-    }
-    res = dumper->inspectorStateDump(dumper->outputRoot);
-    if (res == inspectorFileOpenError || res == inspectorDisabledError) {
-      inspectorUnlockRWLock(&dumper->guard);
-      break;
-    }
-    inspectorUnlockRWLock(&dumper->guard);
-
-    // Sleep only if interval > 0; if interval == 0, dump continuously
+    lock.unlock();
+    inspectorResult_t res = dumper->inspectorStateDump();
+    if (res == inspectorFileOpenError || res == inspectorDisabledError) break;
+    lock.lock();
     if (dumper->sampleIntervalUsecs > 0) {
-      std::this_thread::sleep_for(std::chrono::microseconds(dumper->sampleIntervalUsecs));
+      dumper->wakeup.wait_for(lock, std::chrono::microseconds(dumper->sampleIntervalUsecs),
+                              [dumper] { return !dumper->run; });
     }
   }
-
-  return 0;
+  return nullptr;
 }
 
 /*
  * Description:
  *
- *   Starts the internal dump thread with the specified interval.
+ *   Creates the dumper and optionally starts the internal dump thread.
  *
  * Thread Safety:
  *   Not thread-safe (should be called during initialization).
  *
  * Input:
- *   int64_t intervalUsecs - dump interval in microseconds (-1 = disabled, 0 = continuous, >0 = periodic).
+ *   int64_t intervalUsecs - dump interval in microseconds (-1 = teardown only, 0 = continuous, >0 = periodic).
  *
  * Output:
- *   Dump thread is started if successful.
+ *   A negative interval leaves the dumper ready for synchronous finalization.
  *
  * Return:
  *   inspectorResult_t - success or error code.
  */
-static inspectorResult_t inspectorStartDumpThread(int64_t intervalUsecs) {
-  if (intervalUsecs < 0) {
-    INFO_INSPECTOR( "NCCL Inspector: dump thread disabled "
-                    "(interval is -1); not starting internal dump thread.");
-    return inspectorSuccess;
-  }
-
+static inspectorResult_t inspectorInitDumper(int64_t intervalUsecs) {
   char* dumpdir;
   genDumpDir(&dumpdir);
 
@@ -781,7 +726,10 @@ static inspectorResult_t inspectorStartDumpThread(int64_t intervalUsecs) {
     const char* format = inspectorOtelIsEnabled()
         ? "OTLP"
         : (enableNcclInspectorPromDump ? "Prometheus" : "JSON");
-    if (intervalUsecs == 0) {
+    if (intervalUsecs < 0) {
+      INFO_INSPECTOR("NCCL Inspector will dump at teardown, output directory %s, format %s",
+                     dumpdir, format);
+    } else if (intervalUsecs == 0) {
       INFO_INSPECTOR(
         "NCCL Inspector enabled with continuous dumping, "
         "output directory %s, format %s",
@@ -793,7 +741,7 @@ static inspectorResult_t inspectorStartDumpThread(int64_t intervalUsecs) {
         "output directory %s, format %s",
         intervalUsecs, dumpdir, format);
     }
-    dumper->startThread();
+    if (intervalUsecs >= 0) dumper->startThread();
 
     free(dumpdir);
   } else {
@@ -1050,7 +998,7 @@ static inspectorResult_t initDumpThreadFromEnv() {
     = getRingSizeFromEnv("NCCL_INSPECTOR_DUMP_P2P_RING_SIZE", 1024);
 
   if (enableNcclInspectorDumpThread) {
-    INS_CHK(inspectorStartDumpThread(ncclInspectorDumpIntervalUsecs));
+    INS_CHK(inspectorInitDumper(ncclInspectorDumpIntervalUsecs));
   } else {
     INFO_INSPECTOR(
       "NCCL Inspector: NCCL_INSPECTOR_DUMP_THREAD_ENABLE set to 0; not "
@@ -1388,6 +1336,8 @@ exit:
   return res;
 fail:
   if (commInfoPtr) {
+    inspectorRingFinalize(&commInfoPtr->completedCollRing);
+    inspectorRingFinalize(&commInfoPtr->completedP2pRing);
     free(commInfoPtr);
     commInfoPtr = nullptr;
   }
@@ -1445,11 +1395,7 @@ inspectorResult_t inspectorDelComm(struct inspectorCommInfo *commInfo) {
     return inspectorDeleteUnknownCommError;
   }
 
-  inspectorLockWr(&commInfoPtr->guard);
-  commInfoPtr->dump_coll = false;
-  commInfoPtr->dump_p2p = false;
-  inspectorUnlockRWLock(&commInfoPtr->guard);
-
+  // Keep the pending flags intact until the exporter drains both rings.
   INSPECTOR_LOCK_WR_FLAG(&deletedCommInfoList->guard, locked,
                          "inspectorDelComm: deletedCommInfoList::guard -wr");
   commInfoPtr->next = deletedCommInfoList->comms;
@@ -1757,13 +1703,22 @@ void inspectorUpdateP2pPerf(struct inspectorCompletedOpInfo *completedOp,
  *
  */
 inspectorResult_t inspectorGlobalFinalize() {
-  // Cleanup CUDA wrapper
-  inspectorCudaWrapCleanup();
   if (dumper) {
     dumper->stopThread();
+    // No worker or producers remain. Drain the tail into the same output
+    // before closing it, including when periodic dumping was disabled.
+    inspectorResult_t res = dumper->inspectorStateDump();
+    if (res != inspectorSuccess) {
+      WARN_INSPECTOR("NCCL Inspector: final dump failed: %s", inspectorErrorString(res));
+    }
     delete dumper;
     dumper = nullptr;
   }
+  inspectorCommInfoListFinalize(&g_state.liveComms);
+  inspectorCommInfoListFinalize(&g_state.deletedComms);
+  inspectorLockDestroy(&g_state.liveComms.guard);
+  inspectorLockDestroy(&g_state.deletedComms.guard);
+  inspectorCudaWrapCleanup();
   // Finalize event pools
   inspectorEventPoolFinalize();
   return inspectorSuccess;

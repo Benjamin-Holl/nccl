@@ -24,6 +24,13 @@ static int gInitialized;
 
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
 
+static void inspectorReleaseContext() {
+  pthread_mutex_lock(&gLock);
+  if (--gInitialized == 0) {
+    inspectorGlobalFinalize();
+  }
+  pthread_mutex_unlock(&gLock);
+}
 
 /*
  * Description:
@@ -105,10 +112,10 @@ __hidden ncclResult_t inspectorPluginInit(void** context, uint64_t commHash,
                                           ncclDebugLogger_t logfn) {
   inspectorResult_t res = inspectorSuccess;
   *context = nullptr;
-  logFn = logfn;
 
   pthread_mutex_lock(&gLock);
   if (++gInitialized == 1) {
+    logFn = logfn;
     res = inspectorGlobalInit(rank);
     if (res != inspectorSuccess) {
       INFO_INSPECTOR("Inspector Init Failed %s:%d -> error %d: %s",
@@ -127,6 +134,9 @@ __hidden ncclResult_t inspectorPluginInit(void** context, uint64_t commHash,
   if (res != inspectorSuccess) {
     INFO_INSPECTOR("%s:%d -> error %d: %s", __FILE__, __LINE__, res,
                    inspectorErrorString(res));
+    // NCCL skips finalize for a null context. Balance init here so the
+    // last valid communicator still triggers the final dump.
+    inspectorReleaseContext();
     return ncclSuccess;
   }
   *eActivationMask = ncclProfileColl | ncclProfileKernelCh;
@@ -159,12 +169,9 @@ __hidden ncclResult_t inspectorPluginInit(void** context, uint64_t commHash,
  *
  */
 __hidden ncclResult_t inspectorPluginFinalize(void* context) {
+  if (!context) return ncclSuccess;
   inspectorDelComm((struct inspectorCommInfo *)context);
-  pthread_mutex_lock(&gLock);
-  if (--gInitialized == 0) {
-    inspectorGlobalFinalize();
-  }
-  pthread_mutex_unlock(&gLock);
+  inspectorReleaseContext();
   return ncclSuccess;
 }
 

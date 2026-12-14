@@ -77,9 +77,16 @@ OBJS := $(SRCS:%.cc=$(OBJDIR)/%.o)
 TARGET := libnccl-profiler-inspector.so
 
 # Build rules
-.PHONY: all clean help check-cuda
+.PHONY: all clean help check-cuda test
 
 all: check-cuda $(TARGET)
+
+# Exercise the profiler callbacks with fake device discovery, without a GPU.
+test: $(OBJDIR)/test_finalize
+	python3 test/finalize.py $<
+
+$(OBJDIR)/test_finalize: test/finalize.cc $(filter-out $(OBJDIR)/inspector_cudawrap.o,$(OBJS))
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -o $@ $^ -L$(CUDA_LIB) $(LIBS)
 
 # Check that CUDA installation exists
 check-cuda:
@@ -109,6 +116,8 @@ check-cuda:
 $(TARGET): $(OBJDIR) $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
 	@echo "Built standalone NCCL Inspector: $@"
+
+$(OBJS): | $(OBJDIR)
 
 $(OBJDIR)/%.o: %.cc
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $< -o $@
@@ -145,6 +154,7 @@ help:
 	@echo ""
 	@echo "Targets:"
 	@echo "  all     - Build the inspector library (default)"
+	@echo "  test    - Check final dumps without a GPU"
 	@echo "  clean   - Clean build artifacts"
 	@echo "  help    - Show this help"
 	@echo ""

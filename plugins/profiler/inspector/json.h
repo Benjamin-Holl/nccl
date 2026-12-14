@@ -42,7 +42,7 @@ jsonResult_t jsonLockOutput(jsonFileOutput *jfo);
 jsonResult_t jsonUnlockOutput(jsonFileOutput *jfo);
 
 jsonResult_t jsonInitFileOutput(jsonFileOutput **jfo,
-                                const char *outfile);
+                                const char *outfile, bool append = false);
 
 jsonResult_t jsonFinalizeFileOutput(jsonFileOutput *jfo);
 

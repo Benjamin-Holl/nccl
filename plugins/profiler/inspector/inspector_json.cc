@@ -427,8 +427,9 @@ inspectorResult_t inspectorCommInfoListDump(jsonFileOutput* jfo,
     }
     if (flush) {
       JSON_CHK_GOTO(jsonLockOutput(jfo), res, exit);
-      JSON_CHK_GOTO(jsonFlushOutput(jfo), res, exit);
+      jsonResult_t flushResult = jsonFlushOutput(jfo);
       JSON_CHK_GOTO(jsonUnlockOutput(jfo), res, exit);
+      JSON_CHK_GOTO(flushResult, res, exit);
     }
   }
 exit:

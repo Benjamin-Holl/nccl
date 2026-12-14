@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <condition_variable>
+#include <mutex>
 #include <vector>
 
 #include "json.h"
@@ -202,7 +204,8 @@ struct inspectorDumpThread {
   int64_t sampleIntervalUsecs;
   std::vector<deviceFlushInfo> deviceFlushEntries;
   pthread_t pthread;
-  pthread_rwlock_t guard;
+  std::mutex guard;
+  std::condition_variable wakeup;
 
   // Constructor and destructor implemented in inspector.cc where dependencies are available
   inspectorDumpThread(const char* _outputRoot, int64_t _sampleIntervalUsecs);
@@ -217,10 +220,8 @@ struct inspectorDumpThread {
 
   void startThread();
   void stopThread();
-  inspectorResult_t inspectorStateDump(const char* output_root);
-  inspectorResult_t inspectorStateDumpJSON(const char* output_root);
-  inspectorResult_t inspectorStateDumpProm(const char* output_root);
-  inspectorResult_t inspectorStateDumpOtel(const char* output_root);
+  inspectorResult_t inspectorStateDump();
+  inspectorResult_t dumpComms(struct inspectorCommInfoList* commList);
   static void* dumpMain(void* arg);
 };
 

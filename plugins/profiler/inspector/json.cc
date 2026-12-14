@@ -47,7 +47,7 @@ typedef struct jsonFileOutput {
   pthread_mutex_t mutex;
 } jsonFileOutput;
 
-jsonResult_t jsonInitFileOutput(jsonFileOutput** jfo, const char* outfile) {
+jsonResult_t jsonInitFileOutput(jsonFileOutput** jfo, const char* outfile, bool append) {
   jsonFileOutput* new_jfo = (jsonFileOutput*)malloc(sizeof(jsonFileOutput));
   if (new_jfo == NULL) {
     return jsonMemoryError;
@@ -60,7 +60,7 @@ jsonResult_t jsonInitFileOutput(jsonFileOutput** jfo, const char* outfile) {
   new_jfo->states = NULL;
   new_jfo->state_cap = 0;
   new_jfo->state_n = 0;
-  new_jfo->fp = fopen(outfile, "w");
+  new_jfo->fp = fopen(outfile, append ? "a" : "w");
   if (new_jfo->fp == NULL) {
     free(new_jfo);
     *jfo = 0;
@@ -76,7 +76,7 @@ jsonResult_t jsonNewline(jsonFileOutput* jfo) {
 }
 
 jsonResult_t jsonFlushOutput(jsonFileOutput* jfo) {
-  fflush(jfo->fp);
+  if (fflush(jfo->fp) != 0 || ferror(jfo->fp)) return jsonFileError;
   return jsonSuccess;
 }
 

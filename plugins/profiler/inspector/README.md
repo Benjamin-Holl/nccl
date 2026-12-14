@@ -25,6 +25,8 @@ make
 
 The build system will automatically detect CUDA and NCCL installations from your environment. If you need to specify custom paths, you can set `CUDA_HOME` and `NCCL_HOME` environment variables or pass them as make arguments.
 
+Run `make test` to check final JSON output with simulated profiler events. The test requires the CUDA toolkit and Python 3 but runs without a GPU.
+
 ### Build Options
 
 The Makefile supports several build options:
@@ -77,11 +79,11 @@ export NCCL_INSPECTOR_DUMP_THREAD_INTERVAL_MICROSECONDS=500
 - `NCCL_INSPECTOR_ENABLE_P2P=<0|1>` (default: `1`)
   Enables or disables P2P tracking.
 - `NCCL_INSPECTOR_DUMP_THREAD_ENABLE=<0|1>` (default: `1`)
-  Enables or disables the internal dump thread.
+  Enables or disables the internal dumper, including the final dump.
 - `NCCL_INSPECTOR_DUMP_THREAD_INTERVAL_MICROSECONDS=<interval>` (default: `-1`)
-  Sets the interval (in microseconds) for the internal dump thread to write output. A value of `-1` (default) disables periodic dumping — output is written only at communicator teardown/finalization. A value of `0` enables continuous dumping (dumps as fast as possible). Set to a positive value to enable periodic dumps at the specified interval (e.g., `500` for every 500 µs). When Prometheus mode is enabled (`NCCL_INSPECTOR_PROM_DUMP=1`), a minimum of `30000000` (30 seconds) is enforced to align with the node exporter polling interval.
+  Use `-1` for teardown only, `0` for continuous dumping, or a positive interval in microseconds for periodic dumps. Prometheus mode enforces a minimum periodic interval of 30 seconds. When the last communicator finalizes, Inspector wakes and joins the dump thread, then writes any completed collectives and P2P operations still in the rings. A full ring overwrites the oldest entry, so size each ring for the number of operations between dumps.
 - `NCCL_INSPECTOR_DUMP_DIR=<output_dir>`
-  Sets the output directory for logs. If not set, defaults to `nccl-inspector-unknown-jobid` or `nccl-inspector-<slurm_job_id>` if running under SLURM.
+  Sets the output directory for logs. If not set, defaults to `nccl-inspector-unknown-jobid` or `nccl-inspector-<slurm_job_id>` if running under SLURM. Inspector appends JSON records to the host and PID log across communicator lifetimes. Use a separate directory for each benchmark run.
 - `NCCL_INSPECTOR_DUMP_VERBOSE=<0|1>` (default: `0`)
   Enables verbose output including event trace information.
 - `NCCL_INSPECTOR_PROM_DUMP=<0|1>` (default: `0`)
